@@ -476,33 +476,42 @@ $('bHome').onclick=()=>{$('ovEnd').classList.remove('on');if(NET.mode)netClose()
 
 /* ---------- online: sala por código (retransmissor público, sem servidor próprio) ---------- */
 /* Sala online por retransmissor público (MQTT em WebSocket): passa por qualquer rede, sem conexão direta entre aparelhos.
+   Quem cria a sala escuta em todos os retransmissores; quem entra usa o primeiro que responder.
    Mesma interface usada pelo jogo: peer.on('open'|'connection'|'error'), peer.connect(id) -> conn.on('open'|'data'|'close'), conn.send(). */
-const BROKERS=['wss://broker.hivemq.com:8884/mqtt','wss://broker.emqx.io:8084/mqtt'];
+const BROKERS=['wss://mqtt.eclipseprojects.io:443/mqtt','wss://broker.hivemq.com:8884/mqtt','wss://broker.emqx.io:8084/mqtt','wss://test.mosquitto.org:8081/mqtt'];
 const TOP='squaduno/v2/';
-class RelayConn{constructor(peer,remote,topic){this.peer=remote;this.p=peer;this.topic=topic;this.h={};this.open=false}
+class RelayConn{constructor(peer,remote,topic,cli){this.peer=remote;this.p=peer;this.topic=topic;this.cli=cli;this.h={};this.open=false}
  on(e,f){(this.h[e]=this.h[e]||[]).push(f)}emit(e,...a){(this.h[e]||[]).forEach(f=>{try{f(...a)}catch(x){console.error(x)}})}
- send(d){this.p.pub(this.topic,{t:'msg',from:this.p.id,d})}close(){this.p.pub(this.topic,{t:'bye',from:this.p.id});this.open=false}}
+ send(d){this.p.pub(this.cli,this.topic,{t:'msg',from:this.p.id,d})}close(){this.p.pub(this.cli,this.topic,{t:'bye',from:this.p.id});this.open=false}}
 class RelayPeer{
- constructor(id){this.host=!!id;this.id=id||('g'+Math.random().toString(36).slice(2,10));this.h={};this.conns={};this.bi=0;this.dead=false;this.start()}
+ constructor(id){this.host=!!id;this.id=id||('g'+Math.random().toString(36).slice(2,10));this.h={};this.conns={};this.clis=[];this.dead=false;this.opened=false;
+  if(!window.mqtt){setTimeout(()=>this.emit('error',{type:'no-lib'}));return}
+  if(this.host)BROKERS.forEach(u=>this.dial(u));else this.next(0);
+  this.fail=setTimeout(()=>{if(!this.opened){this.emit('error',{type:'network'})}},this.host?10000:BROKERS.length*7000+2000)}
  on(e,f){(this.h[e]=this.h[e]||[]).push(f)}emit(e,...a){(this.h[e]||[]).forEach(f=>{try{f(...a)}catch(x){console.error(x)}})}
  my(){return this.host?TOP+this.id+'/h':TOP+'c/'+this.id}
- start(){
-  if(!window.mqtt){this.emit('error',{type:'no-lib'});return}
-  const url=BROKERS[this.bi];let opened=false;
-  const will=this.host?{topic:TOP+this.id+'/x',payload:JSON.stringify({t:'bye',from:this.id}),qos:1}:null;
-  const c=this.cli=mqtt.connect(url,{clientId:'su_'+this.id.replace(/[^\w-]/g,'')+'_'+Math.random().toString(36).slice(2,6),clean:true,keepalive:20,connectTimeout:8000,reconnectPeriod:2000,will:will||undefined});
-  const fail=setTimeout(()=>{if(!opened){c.end(true);if(++this.bi<BROKERS.length)this.start();else this.emit('error',{type:'network'})}},9000);
-  c.on('connect',()=>{c.subscribe(this.my(),{qos:1});if(!opened){opened=true;clearTimeout(fail);this.emit('open',this.id)}});
-  c.on('message',(t,buf)=>{let m;try{m=JSON.parse(buf.toString())}catch(e){return}this.recv(t,m)});
+ next(i){if(this.dead||this.opened||i>=BROKERS.length)return;const c=this.dial(BROKERS[i]);const t=setTimeout(()=>{if(!c.ok){c.end(true);this.next(i+1)}},6500);c.on('connect',()=>clearTimeout(t))}
+ dial(url){
+  const will=this.host?{topic:TOP+this.id+'/x',payload:JSON.stringify({t:'bye',from:this.id}),qos:1}:undefined;
+  const c=mqtt.connect(url,{clientId:'su_'+this.id.replace(/[^\w-]/g,'')+'_'+Math.random().toString(36).slice(2,6),clean:true,keepalive:20,connectTimeout:6000,reconnectPeriod:this.host?3000:2000,will});
+  c.on('connect',()=>{if(this.dead){c.end(true);return}c.ok=true;if(!this.clis.includes(c))this.clis.push(c);c.subscribe(this.my(),{qos:1});
+   if(!this.host&&this.out)c.subscribe(TOP+this.out.code+'/x',{qos:1});
+   if(!this.opened){this.opened=true;clearTimeout(this.fail);this.emit('open',this.id)}});
+  c.on('message',(t,buf)=>{let m;try{m=JSON.parse(buf.toString())}catch(e){return}this.recv(c,t,m)});
+  c.on('error',()=>{});
+  if(!this.host)this.cli=c;
+  return c;
  }
- pub(topic,m){if(this.cli&&!this.dead)this.cli.publish(topic,JSON.stringify(m),{qos:1})}
- recv(t,m){
+ pub(c,topic,m){if(c&&!this.dead)try{c.publish(topic,JSON.stringify(m),{qos:1})}catch(e){}}
+ recv(cli,t,m){
   if(this.host){
-   if(m.t==='connect'){let k=this.conns[m.from];if(!k){k=this.conns[m.from]=new RelayConn(this,m.from,TOP+'c/'+m.from);this.emit('connection',k)}
-    this.pub(TOP+'c/'+m.from,{t:'ack',from:this.id});k.lastSeen=Date.now();if(!k.open){k.open=true;k.emit('open')}}
-   else if(m.t==='msg'){const k=this.conns[m.from];if(k){k.lastSeen=Date.now();k.emit('data',m.d)}}
-   else if(m.t==='bye'){const k=this.conns[m.from];if(k){delete this.conns[m.from];k.open=false;k.emit('close')}}
-   else if(m.t==='ping'){const k=this.conns[m.from];if(k)k.lastSeen=Date.now();this.pub(TOP+'c/'+m.from,{t:'pong'})}
+   let k=this.conns[m.from];
+   if(m.t==='connect'){if(!k){k=this.conns[m.from]=new RelayConn(this,m.from,TOP+'c/'+m.from,cli);this.emit('connection',k)}
+    k.cli=cli;this.pub(cli,TOP+'c/'+m.from,{t:'ack',from:this.id});k.lastSeen=Date.now();if(!k.open){k.open=true;k.emit('open')}}
+   else if(!k)return;
+   else if(m.t==='msg'){k.cli=cli;k.lastSeen=Date.now();k.emit('data',m.d)}
+   else if(m.t==='bye'){delete this.conns[m.from];k.open=false;k.emit('close')}
+   else if(m.t==='ping'){k.cli=cli;k.lastSeen=Date.now();this.pub(cli,TOP+'c/'+m.from,{t:'pong'})}
   }else{const k=this.out;if(!k)return;
    if(t===TOP+k.code+'/x'||m.t==='bye'){if(k.open){k.open=false;k.emit('close')}return}
    if(m.t==='ack'){k.lastSeen=Date.now();if(!k.open){k.open=true;clearTimeout(k.wait);k.emit('open')}}
@@ -510,21 +519,19 @@ class RelayPeer{
    else if(m.t==='pong'){k.lastSeen=Date.now()}}
  }
  connect(hostId){
-  const code=hostId.replace(/^.*-/,'');const k=this.out=new RelayConn(this,hostId,TOP+hostId+'/h');k.code=hostId;
+  const k=this.out=new RelayConn(this,hostId,TOP+hostId+'/h',this.cli);k.code=hostId;
   this.cli.subscribe(TOP+hostId+'/x',{qos:1});
-  this.pub(k.topic,{t:'connect',from:this.id});
-  const again=setInterval(()=>{if(k.open||this.dead){clearInterval(again);return}this.pub(k.topic,{t:'connect',from:this.id})},2000);
+  const knock=()=>this.pub(this.cli,k.topic,{t:'connect',from:this.id});knock();
+  const again=setInterval(()=>{if(k.open||this.dead){clearInterval(again);return}knock()},2000);
   k.wait=setTimeout(()=>{if(!k.open){clearInterval(again);this.emit('error',{type:'peer-unavailable'})}},12000);
-  /* cliente avisa que segue vivo; se o anfitrião sumir sem aviso, fecha */
-  this.hb=setInterval(()=>{if(!k.open)return;this.pub(k.topic,{t:'ping',from:this.id});if(Date.now()-k.lastSeen>30000){k.open=false;k.emit('close')}},8000);
+  this.hb=setInterval(()=>{if(!k.open)return;this.pub(this.cli,k.topic,{t:'ping',from:this.id});if(Date.now()-k.lastSeen>30000){k.open=false;k.emit('close')}},8000);
   return k;
  }
  destroy(){if(this.dead)return;
   if(this.out&&this.out.open)this.out.close();
-  if(this.host)this.pub(TOP+this.id+'/x',{t:'bye',from:this.id});
-  this.dead=true;clearInterval(this.hb);clearInterval(this.hostHb);setTimeout(()=>{try{this.cli&&this.cli.end(true)}catch(e){}},300)}
+  if(this.host)this.clis.forEach(c=>this.pub(c,TOP+this.id+'/x',{t:'bye',from:this.id}));
+  this.dead=true;clearInterval(this.hb);clearTimeout(this.fail);const cs=this.clis.slice();setTimeout(()=>cs.forEach(c=>{try{c.end(true)}catch(e){}}),300)}
 }
-
 const PFX='squaduno-sala-';
 const CODECH='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const newCode=()=>Array.from({length:5},()=>CODECH[Math.random()*CODECH.length|0]).join('');
