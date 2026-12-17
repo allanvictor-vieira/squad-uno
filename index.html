@@ -253,7 +253,9 @@ main{max-width:1280px;margin:0 auto;padding:16px}
 <script src="cartas/cartas.js"></script>
 <script src="desenhos.js"></script>
 <script src="ui/ui.js"></script>
-<script src="vendor/mqtt.min.js"></script>
+<script src="vendor/firebase-app-compat.js"></script>
+<script src="vendor/firebase-database-compat.js"></script>
+<script src="vendor/online-config.js"></script>
 <script>
 {
 const FACES=window.CARTAS||{},UI=window.UI||{};
@@ -475,62 +477,51 @@ $('bAgain').onclick=()=>{$('ovEnd').classList.remove('on');if(NET.mode==='host')
 $('bHome').onclick=()=>{$('ovEnd').classList.remove('on');if(NET.mode)netClose();show('home')};
 
 /* ---------- online: sala por código (retransmissor público, sem servidor próprio) ---------- */
-/* Sala online por retransmissor público (MQTT em WebSocket): passa por qualquer rede, sem conexão direta entre aparelhos.
-   Quem cria a sala escuta em todos os retransmissores; quem entra usa o primeiro que responder.
+/* Sala online pelo Firebase Realtime Database (passa pela porta 443, como qualquer site).
    Mesma interface usada pelo jogo: peer.on('open'|'connection'|'error'), peer.connect(id) -> conn.on('open'|'data'|'close'), conn.send(). */
-const BROKERS=['wss://mqtt.eclipseprojects.io:443/mqtt','wss://broker.hivemq.com:8884/mqtt','wss://broker.emqx.io:8084/mqtt','wss://test.mosquitto.org:8081/mqtt'];
-const TOP='squaduno/v2/';
-class RelayConn{constructor(peer,remote,topic,cli){this.peer=remote;this.p=peer;this.topic=topic;this.cli=cli;this.h={};this.open=false}
+let FBDB=null;
+function fbdb(){if(FBDB)return FBDB;if(!window.firebase||!window.FIREBASE_CFG)return null;const app=firebase.apps.length?firebase.app():firebase.initializeApp(window.FIREBASE_CFG);return FBDB=app.database()}
+const salaRef=id=>fbdb().ref('salas/'+id.replace(/^.*-/,''));
+class RelayConn{constructor(peer,remote,ref){this.peer=remote;this.p=peer;this.ref=ref;this.h={};this.open=false}
  on(e,f){(this.h[e]=this.h[e]||[]).push(f)}emit(e,...a){(this.h[e]||[]).forEach(f=>{try{f(...a)}catch(x){console.error(x)}})}
- send(d){this.p.pub(this.cli,this.topic,{t:'msg',from:this.p.id,d})}close(){this.p.pub(this.cli,this.topic,{t:'bye',from:this.p.id});this.open=false}}
+ send(d){if(!this.p.dead)this.ref.push({t:'msg',from:this.p.id,d:JSON.stringify(d)})}close(){this.open=false}}
 class RelayPeer{
- constructor(id){this.host=!!id;this.id=id||('g'+Math.random().toString(36).slice(2,10));this.h={};this.conns={};this.clis=[];this.dead=false;this.opened=false;
-  if(!window.mqtt){setTimeout(()=>this.emit('error',{type:'no-lib'}));return}
-  if(this.host)BROKERS.forEach(u=>this.dial(u));else this.next(0);
-  this.fail=setTimeout(()=>{if(!this.opened){this.emit('error',{type:'network'})}},this.host?10000:BROKERS.length*7000+2000)}
+ constructor(id){this.host=!!id;this.id=id||('g'+Math.random().toString(36).slice(2,10));this.h={};this.conns={};this.dead=false;this.offs=[];
+  const db=fbdb();if(!db){setTimeout(()=>this.emit('error',{type:'no-lib'}));return}
+  const fail=setTimeout(()=>{if(!this.opened)this.emit('error',{type:'network'})},12000);
+  const info=db.ref('.info/connected');const f=s=>{if(s.val()&&!this.opened){this.opened=true;clearTimeout(fail);this.start()}};info.on('value',f);this.offs.push(()=>info.off('value',f))}
  on(e,f){(this.h[e]=this.h[e]||[]).push(f)}emit(e,...a){(this.h[e]||[]).forEach(f=>{try{f(...a)}catch(x){console.error(x)}})}
- my(){return this.host?TOP+this.id+'/h':TOP+'c/'+this.id}
- next(i){if(this.dead||this.opened||i>=BROKERS.length)return;const c=this.dial(BROKERS[i]);const t=setTimeout(()=>{if(!c.ok){c.end(true);this.next(i+1)}},6500);c.on('connect',()=>clearTimeout(t))}
- dial(url){
-  const will=this.host?{topic:TOP+this.id+'/x',payload:JSON.stringify({t:'bye',from:this.id}),qos:1}:undefined;
-  const c=mqtt.connect(url,{clientId:'su_'+this.id.replace(/[^\w-]/g,'')+'_'+Math.random().toString(36).slice(2,6),clean:true,keepalive:20,connectTimeout:6000,reconnectPeriod:this.host?3000:2000,will});
-  c.on('connect',()=>{if(this.dead){c.end(true);return}c.ok=true;if(!this.clis.includes(c))this.clis.push(c);c.subscribe(this.my(),{qos:1});
-   if(!this.host&&this.out)c.subscribe(TOP+this.out.code+'/x',{qos:1});
-   if(!this.opened){this.opened=true;clearTimeout(this.fail);this.emit('open',this.id)}});
-  c.on('message',(t,buf)=>{let m;try{m=JSON.parse(buf.toString())}catch(e){return}this.recv(c,t,m)});
-  c.on('error',()=>{});
-  if(!this.host)this.cli=c;
-  return c;
- }
- pub(c,topic,m){if(c&&!this.dead)try{c.publish(topic,JSON.stringify(m),{qos:1})}catch(e){}}
- recv(cli,t,m){
-  if(this.host){
+ listen(ref,cb){const f=s=>{const m=s.val();s.ref.remove();if(m)cb(m)};ref.on('child_added',f);this.offs.push(()=>ref.off('child_added',f))}
+ async start(){
+  if(!this.host){this.emit('open',this.id);return}
+  const root=this.root=salaRef(this.id);
+  try{await root.set({meta:{criada:firebase.database.ServerValue.TIMESTAMP}});root.onDisconnect().remove()}catch(e){this.emit('error',{type:'network'});return}
+  this.listen(root.child('h'),m=>{
    let k=this.conns[m.from];
-   if(m.t==='connect'){if(!k){k=this.conns[m.from]=new RelayConn(this,m.from,TOP+'c/'+m.from,cli);this.emit('connection',k)}
-    k.cli=cli;this.pub(cli,TOP+'c/'+m.from,{t:'ack',from:this.id});k.lastSeen=Date.now();if(!k.open){k.open=true;k.emit('open')}}
+   if(m.t==='connect'){if(!k){k=this.conns[m.from]=new RelayConn(this,m.from,root.child('c/'+m.from));this.emit('connection',k)}
+    k.ref.push({t:'ack'});if(!k.open){k.open=true;k.emit('open')}}
    else if(!k)return;
-   else if(m.t==='msg'){k.cli=cli;k.lastSeen=Date.now();k.emit('data',m.d)}
-   else if(m.t==='bye'){delete this.conns[m.from];k.open=false;k.emit('close')}
-   else if(m.t==='ping'){k.cli=cli;k.lastSeen=Date.now();this.pub(cli,TOP+'c/'+m.from,{t:'pong'})}
-  }else{const k=this.out;if(!k)return;
-   if(t===TOP+k.code+'/x'||m.t==='bye'){if(k.open){k.open=false;k.emit('close')}return}
-   if(m.t==='ack'){k.lastSeen=Date.now();if(!k.open){k.open=true;clearTimeout(k.wait);k.emit('open')}}
-   else if(m.t==='msg'){k.lastSeen=Date.now();k.emit('data',m.d)}
-   else if(m.t==='pong'){k.lastSeen=Date.now()}}
+   else if(m.t==='msg'){let d;try{d=JSON.parse(m.d)}catch(e){return}k.emit('data',d)}
+   else if(m.t==='bye'){delete this.conns[m.from];k.open=false;k.emit('close');root.child('c/'+m.from).remove()}
+  });
+  this.emit('open',this.id);
  }
  connect(hostId){
-  const k=this.out=new RelayConn(this,hostId,TOP+hostId+'/h',this.cli);k.code=hostId;
-  this.cli.subscribe(TOP+hostId+'/x',{qos:1});
-  const knock=()=>this.pub(this.cli,k.topic,{t:'connect',from:this.id});knock();
-  const again=setInterval(()=>{if(k.open||this.dead){clearInterval(again);return}knock()},2000);
-  k.wait=setTimeout(()=>{if(!k.open){clearInterval(again);this.emit('error',{type:'peer-unavailable'})}},12000);
-  this.hb=setInterval(()=>{if(!k.open)return;this.pub(this.cli,k.topic,{t:'ping',from:this.id});if(Date.now()-k.lastSeen>30000){k.open=false;k.emit('close')}},8000);
+  const root=this.root=salaRef(hostId);const k=this.out=new RelayConn(this,hostId,root.child('h'));
+  root.child('meta').once('value').then(s=>{
+   if(!s.exists()){this.emit('error',{type:'peer-unavailable'});return}
+   const mine=root.child('c/'+this.id);mine.onDisconnect().remove();
+   const bye=root.child('h').push();bye.onDisconnect().set({t:'bye',from:this.id});this.byeRef=bye;
+   this.listen(mine,m=>{if(m.t==='ack'){if(!k.open){k.open=true;clearTimeout(k.wait);k.emit('open')}}else if(m.t==='msg'){let d;try{d=JSON.parse(m.d)}catch(e){return}k.emit('data',d)}});
+   const meta=root.child('meta');const g=s=>{if(!s.exists()&&k.open){k.open=false;k.emit('close')}};meta.on('value',g);this.offs.push(()=>meta.off('value',g));
+   root.child('h').push({t:'connect',from:this.id});
+  }).catch(()=>this.emit('error',{type:'network'}));
+  k.wait=setTimeout(()=>{if(!k.open)this.emit('error',{type:'peer-unavailable'})},15000);
   return k;
  }
- destroy(){if(this.dead)return;
-  if(this.out&&this.out.open)this.out.close();
-  if(this.host)this.clis.forEach(c=>this.pub(c,TOP+this.id+'/x',{t:'bye',from:this.id}));
-  this.dead=true;clearInterval(this.hb);clearTimeout(this.fail);const cs=this.clis.slice();setTimeout(()=>cs.forEach(c=>{try{c.end(true)}catch(e){}}),300)}
+ destroy(){if(this.dead)return;this.dead=true;this.offs.forEach(f=>{try{f()}catch(e){}});
+  if(this.host&&this.root){this.root.onDisconnect().cancel();this.root.remove()}
+  else if(this.root){if(this.byeRef){this.byeRef.onDisconnect().cancel();this.root.child('h').push({t:'bye',from:this.id})}this.root.child('c/'+this.id).onDisconnect().cancel();this.root.child('c/'+this.id).remove()}}
 }
 const PFX='squaduno-sala-';
 const CODECH='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -538,7 +529,8 @@ const newCode=()=>Array.from({length:5},()=>CODECH[Math.random()*CODECH.length|0
 function netStatus(t){$('onStatus').textContent=t}
 function makePeer(id){
  if(window.FakePeer)return new FakePeer(id);
- if(!window.mqtt){netStatus('Não consegui carregar a conexão online. Confira a internet e recarregue a página.');return null}
+ if(!window.FIREBASE_CFG){netStatus('O modo online ainda não foi configurado neste site.');return null}
+ if(!window.firebase){netStatus('Não consegui carregar a conexão online. Confira a internet e recarregue a página.');return null}
  return new RelayPeer(id);
 }
 function netClose(){try{NET.peer&&NET.peer.destroy()}catch(e){}NET.peer=null;NET.conns={};NET.host=null;NET.mode='';NET.code='';NET.lobby=[];$('lobby').hidden=true;$('onForm').hidden=false;netStatus('')}

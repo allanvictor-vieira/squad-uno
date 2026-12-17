@@ -1,0 +1,2 @@
+/* Configuração do Firebase (Realtime Database) usada pela sala online. Não é senha: é feita para ficar no site. */
+window.FIREBASE_CFG={apiKey:"AIzaSyCno0w7SGw4EMfsOzIo8Mrsk1crycqZhWk",authDomain:"squad-uno.firebaseapp.com",databaseURL:"https://squad-uno-default-rtdb.firebaseio.com",projectId:"squad-uno",storageBucket:"squad-uno.firebasestorage.app",messagingSenderId:"59964141199",appId:"1:59964141199:web:8057bca321261ed5378afa"};
